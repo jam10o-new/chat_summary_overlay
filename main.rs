@@ -229,6 +229,11 @@ async fn persist_state(
     }
 }
 
+const REQUESTS_SUBDIR: &str = "requests";
+const RESPONSES_SUBDIR: &str = "responses";
+const MULTIMODAL_SUBDIR: &str = "multimodal_input";
+const SYSTEM_SUBDIR: &str = "system";
+
 //
 // ---------- AgentGraph Interface ----------
 //
@@ -242,10 +247,10 @@ struct AgentGraphHandle {
 impl AgentGraphHandle {
     async fn spawn(work_dir: impl AsRef<Path>) -> Result<Self> {
         let work_dir = work_dir.as_ref().to_path_buf();
-        let request_dir = work_dir.join("requests");
-        let multimodal_dir = work_dir.join("multimodal_input");
-        let response_dir = work_dir.join("responses");
-        let system_dir = work_dir.join("system");
+        let request_dir = work_dir.join(REQUESTS_SUBDIR);
+        let multimodal_dir = work_dir.join(MULTIMODAL_SUBDIR);
+        let response_dir = work_dir.join(RESPONSES_SUBDIR);
+        let system_dir = work_dir.join(SYSTEM_SUBDIR);
 
         // Ensure directories exist
         fs::create_dir_all(&request_dir).await?;
@@ -336,7 +341,6 @@ RULES:
         }
 
         // Create AgentGraph YAML config
-        let config_path = work_dir.join("ag_config.yaml");
         let config_content = format!(
             r#"
 models:
@@ -380,10 +384,11 @@ agents:
             system_dir.display()
         );
 
+        let config_path = work_dir.join("ag_config.yaml");
         fs::write(&config_path, config_content).await?;
 
         // Spawn agentgraph leader process
-        let child = Command::new(AG_BIN)
+        let mut child = Command::new(AG_BIN)
             .arg("leader")
             .arg("--config")
             .arg(&config_path)
@@ -391,6 +396,31 @@ agents:
             .stderr(Stdio::piped())
             .spawn()
             .context("Failed to spawn agentgraph process")?;
+
+        let stdout = child.stdout.take().context("Failed to capture stdout")?;
+        let stderr = child.stderr.take().context("Failed to capture stderr")?;
+
+        // Task to pipe stdout to terminal
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while let Ok(n) = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await {
+                if n == 0 { break; }
+                print!("[AG-STDOUT] {}", line);
+                line.clear();
+            }
+        });
+
+        // Task to pipe stderr to terminal
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await {
+                if n == 0 { break; }
+                eprint!("[AG-STDERR] {}", line);
+                line.clear();
+            }
+        });
 
         Ok(Self {
             _child: child,
@@ -426,6 +456,7 @@ agents:
 struct MessageBatcher {
     queue: Mutex<Vec<PendingMessage>>,
     tx: mpsc::Sender<Vec<InputMessage>>,
+    rng: Mutex<SmallRng>,
 }
 
 impl MessageBatcher {
@@ -433,10 +464,48 @@ impl MessageBatcher {
         Self {
             queue: Mutex::new(Vec::new()),
             tx,
+            rng: Mutex::new(SmallRng::seed_from_u64(42)),
         }
     }
 
-    async fn push(&self, msg: InputMessage, promotion_amount: Option<f64>) {
+    async fn push(&self, state: &web::Data<AppState>, msg: InputMessage, promotion_amount: Option<f64>) {
+        // High score bypass logic
+        let bypass = {
+            let stats = state.user_stats.read().await;
+            let max_score = stats.values().map(|s| s.score).fold(0.0, f64::max);
+            
+            if max_score > 0.0 {
+                let score = get_combined_score(&*stats, &msg.source, &msg.user).await;
+                let prob = (score / max_score).clamp(0.0, 0.5);
+                let mut rng = self.rng.lock().await;
+                rng.random_bool(prob)
+            } else {
+                false
+            }
+        };
+
+        if bypass {
+            let response = AgentResponse {
+                filtered_messages: vec![FilteredMessage {
+                    text: extract_text(&msg.payload).unwrap_or_else(|| msg.payload.to_string()),
+                    users: vec![(msg.user.clone(), promotion_amount.unwrap_or(0.0))],
+                    sources: vec![msg.source.clone()],
+                    original_indices: vec![0],
+                    display_duration_ms: 5000,
+                    priority: 0.5,
+                }],
+                summary: None,
+            };
+
+            let response_id = Uuid::new_v4().to_string();
+            let response_file = PathBuf::from(WORK_DIR).join(RESPONSES_SUBDIR).join(format!("{}.json", response_id));
+
+            if let Ok(json) = serde_json::to_string_pretty(&response) {
+                let _ = fs::write(&response_file, json).await;
+            }
+            return;
+        }
+
         // Attach promotion amount to payload as metadata for agent/frontend
         let mut msg = msg;
         if let Some(amount) = promotion_amount {
@@ -460,9 +529,44 @@ impl MessageBatcher {
 
         if should_flush {
             let batch: Vec<InputMessage> = queue.drain(..).map(|p| p.input).collect();
-            drop(queue); // Release lock before send
+            drop(queue); // Release lock before send or bypass
 
-            let _ = self.tx.send(batch).await;
+            // Probabilistic bypass for small batches
+            let bypass = if batch.len() <= 3 {
+                let mut rng = self.rng.lock().await;
+                rng.random_bool(0.33)
+            } else {
+                false
+            };
+
+            if bypass {
+                let filtered_messages = batch
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, msg)| FilteredMessage {
+                        text: extract_text(&msg.payload).unwrap_or_else(|| msg.payload.to_string()),
+                        users: vec![(msg.user, extract_promotion_amount(&msg.payload).unwrap_or(0.0))],
+                        sources: vec![msg.source],
+                        original_indices: vec![idx],
+                        display_duration_ms: 5000,
+                        priority: 0.5,
+                    })
+                    .collect();
+
+                let response = AgentResponse {
+                    filtered_messages,
+                    summary: None,
+                };
+
+                let response_id = Uuid::new_v4().to_string();
+                let response_file = PathBuf::from(WORK_DIR).join(RESPONSES_SUBDIR).join(format!("{}.json", response_id));
+
+                if let Ok(json) = serde_json::to_string_pretty(&response) {
+                    let _ = fs::write(&response_file, json).await;
+                }
+            } else {
+                let _ = self.tx.send(batch).await;
+            }
             true
         } else {
             false
@@ -571,7 +675,7 @@ async fn input(state: web::Data<AppState>, msg: web::Json<InputMessage>) -> impl
     // Extract promotion amount if present
     let promotion_amount = extract_promotion_amount(&input.payload);
 
-    state.batcher.push(input, promotion_amount).await;
+    state.batcher.push(&state, input, promotion_amount).await;
     let _ = state.batcher.maybe_flush(false).await;
     HttpResponse::Ok().finish()
 }
@@ -782,12 +886,9 @@ fn input_to_chat_message(_idx: usize, input: &InputMessage) -> ChatMessage {
 // WRITER LOOP: Batches messages and writes request files
 // No waiting for responses, no tracking request IDs
 async fn writer_loop(
-    state: web::Data<AppState>,
     agent_handle: Arc<AgentGraphHandle>,
     mut batch_rx: mpsc::Receiver<Vec<InputMessage>>,
 ) {
-    let mut rng = SmallRng::seed_from_u64(42);
-
     while let Some(batch) = batch_rx.recv().await {
         let chat_messages: Vec<ChatMessage> = batch
             .iter()
@@ -795,64 +896,8 @@ async fn writer_loop(
             .map(|(idx, input)| input_to_chat_message(idx, input))
             .collect();
 
-        // Check if we should bypass the agent
-        let mut bypass = false;
-
-        // 1. Probabilistic bypass for small batches
-        if chat_messages.len() <= 3 && rng.random_bool(0.33) {
-            bypass = true;
-        }
-
-        // 2. High score bypass
-        if !bypass {
-            let stats = state.user_stats.read().await;
-            let max_score = stats.values().map(|s| s.score).fold(0.0, f64::max);
-
-            if max_score > 0.0 {
-                for msg in &chat_messages {
-                    let score = get_combined_score(&*stats, &msg.source, &msg.user).await;
-                    // Probability scales with score relative to max score
-                    let prob = (score / max_score).clamp(0.0, 0.5);
-                    if rng.random_bool(prob) {
-                        bypass = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if bypass {
-            // Generate agent response programmatically
-            let filtered_messages = chat_messages
-                .into_iter()
-                .enumerate()
-                .map(|(idx, msg)| FilteredMessage {
-                    text: msg.text,
-                    users: vec![(msg.user, msg.promotion_amount.unwrap_or(0.0))],
-                    sources: vec![msg.source],
-                    original_indices: vec![idx],
-                    display_duration_ms: 5000,
-                    priority: 0.5,
-                })
-                .collect();
-
-            let response = AgentResponse {
-                filtered_messages,
-                summary: None,
-            };
-
-            let response_id = Uuid::new_v4().to_string();
-            let response_file = agent_handle
-                .response_dir
-                .join(format!("{}.json", response_id));
-
-            if let Ok(json) = serde_json::to_string_pretty(&response) {
-                let _ = fs::write(&response_file, json).await;
-            }
-        } else {
-            if let Err(e) = agent_handle.submit_batch(&chat_messages).await {
-                eprintln!("Failed to submit batch: {}", e);
-            }
+        if let Err(e) = agent_handle.submit_batch(&chat_messages).await {
+            eprintln!("Failed to submit batch: {}", e);
         }
         // That's it! No waiting, no tracking. Fire and forget.
     }
@@ -1074,9 +1119,8 @@ async fn main() -> std::io::Result<()> {
 
     // Spawn writer loop (batches -> requests)
     let writer_handle = Arc::clone(&agent_handle);
-    let state_writer = state.clone();
     tokio::spawn(async move {
-        writer_loop(state_writer, writer_handle, batch_rx).await;
+        writer_loop(writer_handle, batch_rx).await;
     });
 
     // Spawn reader loop (filesystem -> processed responses)
