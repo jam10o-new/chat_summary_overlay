@@ -782,9 +782,12 @@ fn input_to_chat_message(_idx: usize, input: &InputMessage) -> ChatMessage {
 // WRITER LOOP: Batches messages and writes request files
 // No waiting for responses, no tracking request IDs
 async fn writer_loop(
+    state: web::Data<AppState>,
     agent_handle: Arc<AgentGraphHandle>,
     mut batch_rx: mpsc::Receiver<Vec<InputMessage>>,
 ) {
+    let mut rng = SmallRng::seed_from_u64(42);
+
     while let Some(batch) = batch_rx.recv().await {
         let chat_messages: Vec<ChatMessage> = batch
             .iter()
@@ -792,8 +795,64 @@ async fn writer_loop(
             .map(|(idx, input)| input_to_chat_message(idx, input))
             .collect();
 
-        if let Err(e) = agent_handle.submit_batch(&chat_messages).await {
-            eprintln!("Failed to submit batch: {}", e);
+        // Check if we should bypass the agent
+        let mut bypass = false;
+
+        // 1. Probabilistic bypass for small batches
+        if chat_messages.len() <= 3 && rng.random_bool(0.33) {
+            bypass = true;
+        }
+
+        // 2. High score bypass
+        if !bypass {
+            let stats = state.user_stats.read().await;
+            let max_score = stats.values().map(|s| s.score).fold(0.0, f64::max);
+
+            if max_score > 0.0 {
+                for msg in &chat_messages {
+                    let score = get_combined_score(&*stats, &msg.source, &msg.user).await;
+                    // Probability scales with score relative to max score
+                    let prob = (score / max_score).clamp(0.0, 0.5);
+                    if rng.random_bool(prob) {
+                        bypass = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if bypass {
+            // Generate agent response programmatically
+            let filtered_messages = chat_messages
+                .into_iter()
+                .enumerate()
+                .map(|(idx, msg)| FilteredMessage {
+                    text: msg.text,
+                    users: vec![(msg.user, msg.promotion_amount.unwrap_or(0.0))],
+                    sources: vec![msg.source],
+                    original_indices: vec![idx],
+                    display_duration_ms: 5000,
+                    priority: 0.5,
+                })
+                .collect();
+
+            let response = AgentResponse {
+                filtered_messages,
+                summary: None,
+            };
+
+            let response_id = Uuid::new_v4().to_string();
+            let response_file = agent_handle
+                .response_dir
+                .join(format!("{}.json", response_id));
+
+            if let Ok(json) = serde_json::to_string_pretty(&response) {
+                let _ = fs::write(&response_file, json).await;
+            }
+        } else {
+            if let Err(e) = agent_handle.submit_batch(&chat_messages).await {
+                eprintln!("Failed to submit batch: {}", e);
+            }
         }
         // That's it! No waiting, no tracking. Fire and forget.
     }
@@ -854,10 +913,13 @@ async fn reader_loop(response_dir: PathBuf, response_tx: mpsc::Sender<ProcessedR
                                 Ok(response) => {
                                     let _ = response_tx
                                         .send(ProcessedResponse {
-                                            filtered_messages: response.filtered_messages,
+                                            filtered_messages: response.filtered_messages.clone(),
                                         })
                                         .await;
-                                    eprintln!("Agent response read!");
+                                    eprintln!(
+                                        "Agent response read! {} Messages",
+                                        response.filtered_messages.len()
+                                    );
                                     processed_files.insert(path.clone());
                                 }
                                 Err(e) => {
@@ -945,6 +1007,10 @@ async fn processor_loop(
             };
 
             let _ = state.tx.send(event);
+
+            // Add a randomized pause after each message for readability
+            let delay = rng.random_range(0..=(duration_ms / 2));
+            sleep(Duration::from_millis(delay)).await;
         }
     }
 }
@@ -1008,8 +1074,9 @@ async fn main() -> std::io::Result<()> {
 
     // Spawn writer loop (batches -> requests)
     let writer_handle = Arc::clone(&agent_handle);
+    let state_writer = state.clone();
     tokio::spawn(async move {
-        writer_loop(writer_handle, batch_rx).await;
+        writer_loop(state_writer, writer_handle, batch_rx).await;
     });
 
     // Spawn reader loop (filesystem -> processed responses)
